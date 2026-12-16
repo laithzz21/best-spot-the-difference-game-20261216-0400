@@ -1,0 +1,764 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Midnight Conservatory — Spot the Seven</title>
+<style>
+  html,body{margin:0;padding:0;background:#0b1a17;height:100%;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center;font-family:Georgia,'Times New Roman',serif}
+  canvas{display:block;max-width:100vw;max-height:100vh;box-shadow:0 18px 60px rgba(0,0,0,.55);cursor:crosshair}
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720" aria-label="The Midnight Conservatory, a spot the difference game"></canvas>
+<script>
+'use strict';
+/* The Midnight Conservatory — Spot the Seven.
+   Two pictures of the same glasshouse sit side by side; the right-hand twin
+   has quietly changed seven details. Ring them all before the clock runs
+   out, across three visits: Fern Dawn, Orchid Noon and Moonmoth Night.
+   One self-contained file: every pixel is drawn in code, sounds are
+   WebAudio bleeps, nothing is fetched. Runs are seeded (?seed=7) and
+   screenshots stage deterministically (?shot=cover|play|hint|win). */
+
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = 1280, H = 720;
+const PANEL = { y: 104, w: 600, h: 512, lx: 24, rx: 656 };
+const params = new URLSearchParams(location.search);
+const SEED = (parseInt(params.get('seed') || '7', 10) || 7) >>> 0;
+const SHOT = params.get('shot') || '';
+
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+
+/* ---------- rounds & differences ----------
+   Each difference is a spot in panel-local coordinates plus a label.
+   drawScene() reads `alt` (right picture) + round to change exactly
+   these seven details, so the pictures can never drift apart elsewhere. */
+const ROUNDS = [
+  { name:'I · Fern Dawn',      time:120, tol:40,
+    sky:['#f7d9a8','#f3b98a','#cfe3c0'], hill:'#8fb573', floor:'#7a5a3d', tile:'#8a6a48',
+    glass:'rgba(255,244,214,.20)', glow:'#ffd98a',
+    diffs:[
+      {x:92, y:112,r:36,label:'the clock tells a different time'},
+      {x:388,y:172,r:34,label:'the butterfly has flown away'},
+      {x:150,y:212,r:32,label:'the left lantern burns teal'},
+      {x:214,y:478,r:32,label:'one tulip turned violet'},
+      {x:258,y:146,r:36,label:'the owl dozed off'},
+      {x:96, y:452,r:40,label:'the watering can changed colour'},
+      {x:528,y:468,r:34,label:'a mushroom is missing'},
+    ]},
+  { name:'II · Orchid Noon',   time:105, tol:36,
+    sky:['#bfe6f2','#dff3e4','#fdf0c8'], hill:'#6fae6a', floor:'#6e5136', tile:'#7d5f40',
+    glass:'rgba(255,255,255,.16)', glow:'#fff3b0',
+    diffs:[
+      {x:502,y:82, r:40,label:'the sun lost its rays'},
+      {x:508,y:302,r:38,label:'a book vanished from the shelf'},
+      {x:335,y:398,r:40,label:'the fountain leaps higher'},
+      {x:66, y:196,r:34,label:'the hanging pot lost its stripes'},
+      {x:452,y:352,r:34,label:'the teapot stopped steaming'},
+      {x:300,y:494,r:38,label:'the rug medallion changed colour'},
+      {x:150,y:118,r:34,label:'a songbird arrived on the branch'},
+    ]},
+  { name:'III · Moonmoth Night', time:90, tol:32,
+    sky:['#16264d','#27406b','#3d5a63'], hill:'#22392f', floor:'#4a3826', tile:'#584430',
+    glass:'rgba(190,220,255,.10)', glow:'#ffe9a8',
+    diffs:[
+      {x:502,y:82, r:40,label:'the crescent moon is full'},
+      {x:118,y:66, r:32,label:'one star burns brighter'},
+      {x:462,y:212,r:32,label:'the right lantern went dark'},
+      {x:556,y:428,r:38,label:'the great fern turned silver'},
+      {x:300,y:88, r:36,label:'the sign swapped leaf for star'},
+      {x:258,y:162,r:34,label:'the owl changed its scarf'},
+      {x:366,y:458,r:34,label:'a lotus bloomed in the fountain'},
+    ]},
+];
+
+/* ---------- state ---------- */
+let state = 'title';            // title | play | pause | clear | win | lose
+let round = 0, found = new Set(), score = 0, hearts = 3, hints = 3;
+let timeLeft = ROUNDS[0].time, streak = 0, hintIdx = -1, hintUntil = 0;
+let message = '', messageUntil = 0, shakeUntil = 0, muted = false;
+let cross = { panel:0, x:300, y:256, shown:false };
+let bursts = [], ripples = [], lastFoundAt = 0;
+let elapsed = 0;
+
+function resetGame(){
+  round = 0; score = 0; hearts = 3; hints = 3; streak = 0;
+  startRound(0);
+}
+function startRound(r){
+  round = r; found = new Set(); hintIdx = -1;
+  timeLeft = ROUNDS[r].time; bursts = []; ripples = [];
+  message = ROUNDS[r].name + ' — seven details have changed.';
+  messageUntil = elapsed + 3.2;
+  state = 'play';
+}
+
+/* ---------- sound (WebAudio, created on first gesture) ---------- */
+let AC = null;
+function beep(freq, dur, type, vol, slideTo){
+  if (muted) return;
+  try{
+    if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+    if (AC.state === 'suspended') AC.resume();
+    const o = AC.createOscillator(), g = AC.createGain(), t = AC.currentTime;
+    o.type = type || 'sine'; o.frequency.setValueAtTime(freq, t);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+    g.gain.setValueAtTime(vol || .12, t);
+    g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+    o.connect(g).connect(AC.destination); o.start(t); o.stop(t + dur + .02);
+  }catch(e){ /* sound is optional */ }
+}
+const sndFind  = () => { beep(880,.16,'sine',.14,1320); setTimeout(()=>beep(1568,.2,'sine',.08),70); };
+const sndWrong = () => beep(190,.25,'triangle',.14,120);
+const sndHint  = () => beep(1175,.3,'sine',.09,1568);
+const sndWin   = () => [523,659,784,1047].forEach((f,i)=>setTimeout(()=>beep(f,.32,'sine',.12),i*130));
+const sndLose  = () => [392,330,262].forEach((f,i)=>setTimeout(()=>beep(f,.35,'triangle',.11),i*170));
+
+/* ---------- drawing helpers ---------- */
+function circ(x,y,r,fill){ctx.beginPath();ctx.arc(x,y,r,0,7);if(fill){ctx.fillStyle=fill;ctx.fill();}}
+function ell(x,y,rx,ry,fill){ctx.beginPath();ctx.ellipse(x,y,rx,ry,0,0,7);if(fill){ctx.fillStyle=fill;ctx.fill();}}
+function rr(x,y,w,h,r,fill){ctx.beginPath();ctx.roundRect(x,y,w,h,r);if(fill){ctx.fillStyle=fill;ctx.fill();}}
+function line(x1,y1,x2,y2,style,width){ctx.beginPath();ctx.moveTo(x1,y1);ctx.lineTo(x2,y2);ctx.strokeStyle=style;ctx.lineWidth=width||2;ctx.stroke();}
+function leaf(x,y,len,ang,fill){
+  ctx.save();ctx.translate(x,y);ctx.rotate(ang);
+  ctx.beginPath();ctx.moveTo(0,0);ctx.quadraticCurveTo(len*.5,-len*.32,len,0);
+  ctx.quadraticCurveTo(len*.5,len*.32,0,0);ctx.fillStyle=fill;ctx.fill();
+  ctx.restore();
+}
+function text(str,x,y,size,fill,align,weight){
+  ctx.font=(weight||'600')+' '+size+'px Georgia,serif';
+  ctx.textAlign=align||'left';ctx.textBaseline='middle';
+  ctx.fillStyle=fill;ctx.fillText(str,x,y);
+}
+
+/* ---------- the glasshouse scene ----------
+   Drawn twice per frame (left truth, right twin). `alt` flips exactly the
+   current round's seven details; everything else is identical code. */
+function drawScene(ox, oy, alt, t){
+  const R = ROUNDS[round];
+  const X = v => ox + v, Y = v => oy + v;
+  ctx.save();
+  ctx.beginPath(); ctx.roundRect(ox, oy, PANEL.w, PANEL.h, 14); ctx.clip();
+
+  // sky through the glass
+  const sky = ctx.createLinearGradient(0, oy, 0, oy + 400);
+  sky.addColorStop(0, R.sky[0]); sky.addColorStop(.55, R.sky[1]); sky.addColorStop(1, R.sky[2]);
+  ctx.fillStyle = sky; ctx.fillRect(ox, oy, PANEL.w, PANEL.h);
+
+  // stars (night) / drifting motes (day), seeded so both twins agree
+  const rng = mulberry32(SEED * 977 + round * 131);
+  for (let i = 0; i < 46; i++){
+    const sx = rng() * 600, sy = rng() * 240, sr = .8 + rng() * 1.7;
+    if (round === 2){
+      const bright = alt && Math.abs(sx - 118) < 60 && Math.abs(sy - 66) < 50;
+      circ(X(sx), Y(sy), bright ? sr + 1.6 : sr, bright ? '#fff6c9' : 'rgba(255,255,240,.75)');
+    } else {
+      circ(X(sx), Y(sy + 30), sr, 'rgba(255,255,255,.35)');
+    }
+  }
+  if (round === 2){ // the one bright star, exactly at its difference spot
+    const bx = X(118), by = Y(66);
+    circ(bx, by, alt ? 7 : 3, alt ? '#fff3b0' : 'rgba(255,255,240,.8)');
+    if (alt){ line(bx-16,by,bx+16,by,'rgba(255,243,176,.8)',2); line(bx,by-16,bx,by+16,'rgba(255,243,176,.8)',2); }
+  }
+
+  // sun / moon
+  const mx = X(502), my = Y(82);
+  if (round === 2){
+    circ(mx, my, 30, '#f6ecd2');
+    if (!alt) circ(mx + 14, my - 8, 26, R.sky[0]);       // crescent bite
+    circ(mx - 10, my + 8, 4, 'rgba(180,165,130,.5)');
+    circ(mx + 8, my + 14, 3, 'rgba(180,165,130,.5)');
+  } else {
+    const rays = (round === 1 && alt) ? 0 : 12;
+    ctx.strokeStyle = 'rgba(255,190,80,.85)'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+    for (let i = 0; i < rays; i++){
+      const a = i / rays * Math.PI * 2 + .2;
+      line(mx + Math.cos(a) * 40, my + Math.sin(a) * 40, mx + Math.cos(a) * 54, my + Math.sin(a) * 54, 'rgba(255,190,80,.85)', 4);
+    }
+    circ(mx, my, 32, round === 0 ? '#ffb45e' : '#ffd94d');
+    circ(mx, my, 26, round === 0 ? '#ffc987' : '#ffe98a');
+  }
+
+  // distant hills + glasshouse arch panes
+  ctx.beginPath(); ctx.moveTo(ox, Y(330));
+  ctx.quadraticCurveTo(X(140), Y(250), X(300), Y(318));
+  ctx.quadraticCurveTo(X(450), Y(258), X(600), Y(322));
+  ctx.lineTo(X(600), Y(512)); ctx.lineTo(ox, Y(512)); ctx.closePath();
+  ctx.fillStyle = R.hill; ctx.fill();
+  ctx.strokeStyle = 'rgba(46,74,60,.55)'; ctx.lineWidth = 5;
+  for (let i = 0; i <= 4; i++){ const px = ox + i * 150; line(px, oy, px, Y(400), 'rgba(46,74,60,.45)', 5); }
+  ctx.beginPath(); ctx.arc(X(300), Y(400), 398, Math.PI, 2 * Math.PI);
+  ctx.strokeStyle = 'rgba(46,74,60,.6)'; ctx.lineWidth = 7; ctx.stroke();
+  ctx.beginPath(); ctx.arc(X(300), Y(400), 300, Math.PI, 2 * Math.PI);
+  ctx.strokeStyle = 'rgba(46,74,60,.35)'; ctx.lineWidth = 4; ctx.stroke();
+  ctx.fillStyle = R.glass; ctx.fillRect(ox, oy, PANEL.w, 190);
+
+  // floor tiles
+  ctx.fillStyle = R.floor; ctx.fillRect(ox, Y(400), PANEL.w, 112);
+  ctx.strokeStyle = R.tile; ctx.lineWidth = 2;
+  for (let i = 0; i <= 10; i++) line(ox + i * 60, Y(400), ox + i * 60 - 26, Y(512), R.tile, 2);
+  line(ox, Y(436), X(600), Y(436), R.tile, 2);
+  line(ox, Y(474), X(600), Y(474), R.tile, 2);
+
+  // rug with medallion
+  ell(X(300), Y(494), 150, 24, '#7c3f4d');
+  ell(X(300), Y(494), 128, 18, '#96505f');
+  const med = (round === 1 && alt) ? '#3f7d8c' : '#e0b25e';
+  ctx.save(); ctx.translate(X(300), Y(494)); ctx.rotate(Math.PI / 4);
+  ctx.fillStyle = med; ctx.fillRect(-13, -13, 26, 26);
+  ctx.fillStyle = '#7c3f4d'; ctx.fillRect(-6, -6, 12, 12); ctx.restore();
+
+  // great tree, left of centre
+  ctx.strokeStyle = '#5d4230'; ctx.lineCap = 'round';
+  line(X(196), Y(404), X(206), Y(238), '#5d4230', 20);
+  line(X(204), Y(268), X(142), Y(196), '#5d4230', 11);
+  line(X(206), Y(252), X(272), Y(188), '#5d4230', 11);
+  line(X(205), Y(238), X(212), Y(160), '#5d4230', 9);
+  const canopy = round === 2 ? ['#2c5a43','#35704f','#2c5a43'] : ['#3e7d4e','#4c9459','#35704a'];
+  [[150,168,52],[214,132,60],[276,168,50],[184,196,46],[248,200,44],[214,172,52]].forEach((c,i)=>circ(X(c[0]),Y(c[1]),c[2],canopy[i%3]));
+  const frng = mulberry32(SEED * 31 + 7);
+  for (let i = 0; i < 26; i++){ // little oranges in the canopy
+    const a = frng() * 7, d = 20 + frng() * 78;
+    circ(X(214 + Math.cos(a) * d), Y(168 + Math.sin(a) * d * .72), 4.5, '#f29a3c');
+  }
+  // songbird (round II difference)
+  if (round === 1 && alt){
+    ell(X(150), Y(118), 15, 10, '#4a90c2'); circ(X(163), Y(110), 8, '#5aa3d4');
+    ctx.beginPath(); ctx.moveTo(X(170),Y(110)); ctx.lineTo(X(182),Y(113)); ctx.lineTo(X(170),Y(116)); ctx.closePath();
+    ctx.fillStyle = '#e8a33d'; ctx.fill();
+    leaf(X(138), Y(120), 22, 2.7, '#35709e');
+    circ(X(165), Y(108), 2, '#16303f');
+  }
+
+  // owl on the branch
+  const owlX = X(258), owlY = Y(146);
+  ell(owlX, owlY + 16, 19, 23, '#8a6a4a');
+  ell(owlX, owlY + 22, 12, 15, '#d9c3a0');
+  circ(owlX - 8, owlY, 9, '#a07c55'); circ(owlX + 8, owlY, 9, '#a07c55');
+  const asleep = round === 0 && alt;
+  if (asleep){
+    line(owlX-13,owlY,owlX-3,owlY,'#3a2a1c',3); line(owlX+3,owlY,owlX+13,owlY,'#3a2a1c',3);
+    text('z', owlX + 24, owlY - 18, 20, '#dfe9ff', 'center', '700');
+    text('z', owlX + 36, owlY - 34, 14, '#dfe9ff', 'center', '700');
+  } else {
+    circ(owlX - 8, owlY, 5.5, '#fff'); circ(owlX + 8, owlY, 5.5, '#fff');
+    circ(owlX - 8, owlY, 2.8, '#241a10'); circ(owlX + 8, owlY, 2.8, '#241a10');
+  }
+  ctx.beginPath(); ctx.moveTo(owlX-4,owlY+7); ctx.lineTo(owlX+4,owlY+7); ctx.lineTo(owlX,owlY+13); ctx.closePath();
+  ctx.fillStyle = '#e8a33d'; ctx.fill();
+  // scarf (round III difference)
+  const scarf = (round === 2 && alt) ? '#c94f6d' : '#3f7d8c';
+  rr(owlX - 15, owlY + 14, 30, 9, 4, scarf);
+  rr(owlX + 6, owlY + 20, 8, 18, 3, scarf);
+
+  // hanging sign (round III difference)
+  line(X(300), Y(30), X(300), Y(64), 'rgba(46,74,60,.8)', 3);
+  rr(X(252), Y(64), 96, 48, 9, '#4a3826');
+  rr(X(258), Y(70), 84, 36, 6, '#5d4732');
+  if (round === 2 && alt){
+    ctx.save(); ctx.translate(X(300), Y(88)); ctx.fillStyle = '#ffd94d';
+    ctx.beginPath();
+    for (let i = 0; i < 10; i++){ const a = -Math.PI/2 + i*Math.PI/5, rad = i%2 ? 7 : 16;
+      ctx[i?'lineTo':'moveTo'](Math.cos(a)*rad, Math.sin(a)*rad); }
+    ctx.closePath(); ctx.fill(); ctx.restore();
+  } else {
+    leaf(X(284), Y(96), 34, -.7, '#7fc46a');
+    line(X(284), Y(96), X(314), Y(76), '#4c9459', 2);
+  }
+
+  // wall clock (round I difference)
+  const ckx = X(92), cky = Y(112);
+  circ(ckx, cky, 34, '#4a3826'); circ(ckx, cky, 28, '#f7ecd4');
+  for (let i = 0; i < 12; i++){ const a = i * Math.PI / 6;
+    circ(ckx + Math.cos(a) * 23, cky + Math.sin(a) * 23, i % 3 ? 1.6 : 2.8, '#4a3826'); }
+  const mins = (round === 0 && alt) ? 35 : 10, hrs = (round === 0 && alt) ? 4.58 : 10.17;
+  const ha = (hrs % 12) / 12 * Math.PI * 2 - Math.PI / 2;
+  const ma = mins / 60 * Math.PI * 2 - Math.PI / 2;
+  line(ckx, cky, ckx + Math.cos(ha) * 14, cky + Math.sin(ha) * 14, '#33261a', 4);
+  line(ckx, cky, ckx + Math.cos(ma) * 21, cky + Math.sin(ma) * 21, '#33261a', 3);
+  circ(ckx, cky, 3.5, '#b5502e');
+
+  // hanging plant (round II difference: stripes)
+  line(X(66), Y(96), X(66), Y(168), 'rgba(46,74,60,.8)', 3);
+  for (let i = 0; i < 7; i++) leaf(X(66), Y(196), 34 + (i % 3) * 8, -2.6 + i * .42, i % 2 ? '#4c9459' : '#35704a');
+  ctx.beginPath(); ctx.moveTo(X(42),Y(182)); ctx.lineTo(X(90),Y(182)); ctx.lineTo(X(82),Y(216)); ctx.lineTo(X(50),Y(216)); ctx.closePath();
+  ctx.fillStyle = '#b5502e'; ctx.fill();
+  if (!(round === 1 && alt)){ line(X(46),Y(193),X(86),Y(193),'#f2d492',4); line(X(48),Y(204),X(84),Y(204),'#f2d492',4); }
+
+  // two hanging lanterns (round I left colour, round III right dark)
+  [[150,'left'],[462,'right']].forEach(([lx,side])=>{
+    line(X(lx), Y(120), X(lx), Y(184), 'rgba(46,74,60,.8)', 3);
+    let glow = R.glow;
+    if (round === 0 && alt && side === 'left') glow = '#57c8b8';
+    if (round === 2 && alt && side === 'right') glow = '#5a6470';
+    const flick = .9 + Math.sin(t * 7 + lx) * .08;
+    const g = ctx.createRadialGradient(X(lx),Y(212),4,X(lx),Y(212),52*flick);
+    g.addColorStop(0, glow); g.addColorStop(1, 'rgba(255,220,140,0)');
+    ctx.globalAlpha = (round === 2 && alt && side === 'right') ? .12 : .5;
+    circ(X(lx), Y(212), 52 * flick, g); ctx.globalAlpha = 1;
+    rr(X(lx - 15), Y(186), 30, 8, 3, '#3a2c1e');
+    rr(X(lx - 13), Y(194), 26, 36, 7, glow);
+    rr(X(lx - 15), Y(230), 30, 8, 3, '#3a2c1e');
+    line(X(lx), Y(194), X(lx), Y(230), 'rgba(58,44,30,.55)', 2);
+  });
+
+  // butterfly (round I difference)
+  if (!(round === 0 && alt)){
+    const bx = X(388 + Math.sin(t * 1.7) * 7), by = Y(172 + Math.cos(t * 2.3) * 6);
+    const flap = .55 + Math.abs(Math.sin(t * 9)) * .45;
+    ell(bx - 13 * flap, by - 6, 14 * flap, 10, '#8e6cc9');
+    ell(bx + 13 * flap, by - 6, 14 * flap, 10, '#a583d8');
+    ell(bx - 10 * flap, by + 8, 10 * flap, 7, '#6d4fa8');
+    ell(bx + 10 * flap, by + 8, 10 * flap, 7, '#7d5cb8');
+    ell(bx, by, 3.5, 13, '#33261a');
+    line(bx, by - 12, bx - 8, by - 24, '#33261a', 2);
+    line(bx, by - 12, bx + 8, by - 24, '#33261a', 2);
+  }
+
+  // shelf with books + pots, right side (round II: a book missing)
+  rr(X(440), Y(330), 140, 10, 3, '#5d4230');
+  rr(X(440), Y(262), 140, 10, 3, '#5d4230');
+  line(X(448), Y(272), X(448), Y(404), '#4a3826', 6);
+  line(X(572), Y(272), X(572), Y(404), '#4a3826', 6);
+  const bookCols = ['#b5502e','#3f7d8c','#e0b25e','#6d4fa8','#4c9459','#c94f6d'];
+  bookCols.forEach((c,i)=>{
+    if (round === 1 && alt && i === 3) return;
+    rr(X(452 + i * 19), Y(282 + (i % 2) * 5), 15, 48 - (i % 2) * 5, 2, c);
+    line(X(455 + i * 19), Y(292 + (i % 2) * 5), X(464 + i * 19), Y(292 + (i % 2) * 5), 'rgba(255,255,255,.65)', 2);
+  });
+  // teapot on the lower shelf (round II: steam)
+  const tpx = X(452), tpy = Y(362);
+  ell(tpx, tpy, 26, 19, '#3f7d8c');
+  ctx.beginPath(); ctx.moveTo(tpx+20,tpy-6); ctx.quadraticCurveTo(tpx+40,tpy-18,tpx+42,tpy-2);
+  ctx.quadraticCurveTo(tpx+32,tpy+4,tpx+22,tpy+4); ctx.closePath(); ctx.fillStyle = '#35707f'; ctx.fill();
+  ctx.beginPath(); ctx.arc(tpx - 26, tpy - 2, 11, Math.PI * .6, Math.PI * 1.5);
+  ctx.strokeStyle = '#35707f'; ctx.lineWidth = 5; ctx.stroke();
+  circ(tpx, tpy - 20, 6, '#e0b25e');
+  if (!(round === 1 && alt)){
+    ctx.strokeStyle = 'rgba(255,255,255,.85)'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+    for (let i = 0; i < 2; i++){
+      ctx.beginPath();
+      const sx = tpx - 6 + i * 13, ph = Math.sin(t * 2.4 + i * 2) * 4;
+      ctx.moveTo(sx, tpy - 30);
+      ctx.quadraticCurveTo(sx + 7 + ph, tpy - 44, sx + ph, tpy - 58);
+      ctx.stroke();
+    }
+  }
+  // potted orchid beside the teapot
+  ctx.beginPath(); ctx.moveTo(X(512),Y(372)); ctx.lineTo(X(552),Y(372)); ctx.lineTo(X(545),Y(404)); ctx.lineTo(X(519),Y(404)); ctx.closePath();
+  ctx.fillStyle = '#8e6cc9'; ctx.fill();
+  for (let i = 0; i < 5; i++) leaf(X(532), Y(374), 36, -2.4 + i * .45, '#4c9459');
+  [[516,340],[532,328],[548,342]].forEach(p=>{
+    for (let i = 0; i < 5; i++){ const a = i / 5 * Math.PI * 2;
+      ell(X(p[0] + Math.cos(a) * 7), Y(p[1] + Math.sin(a) * 7), 6, 4.5, '#e58bb5'); }
+    circ(X(p[0]), Y(p[1]), 3.5, '#ffd94d');
+  });
+
+  // fountain, centre (round II leap, round III lotus)
+  const fx = X(335);
+  ell(fx, Y(458), 86, 22, '#7d8a90');
+  ell(fx, Y(452), 80, 19, '#9db3ba');
+  ell(fx, Y(452), 68, 15, round === 2 ? '#2e5a6e' : '#6fc3d8');
+  rr(fx - 9, Y(398), 18, 52, 6, '#8a9aa0');
+  ell(fx, Y(398), 34, 10, '#9db3ba');
+  ell(fx, Y(396), 27, 7, round === 2 ? '#2e5a6e' : '#6fc3d8');
+  circ(fx, Y(384), 8, '#8a9aa0');
+  const leap = (round === 1 && alt) ? 62 : 34;
+  ctx.strokeStyle = 'rgba(190,235,250,.9)'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+  [-1, 1].forEach(s=>{
+    ctx.beginPath(); ctx.moveTo(fx, Y(382));
+    ctx.quadraticCurveTo(fx + s * 26, Y(382 - leap), fx + s * 52, Y(448));
+    ctx.stroke();
+  });
+  for (let i = 0; i < 9; i++){
+    const ph = (t * .9 + i / 9) % 1, s = i % 2 ? 1 : -1;
+    circ(fx + s * 52 * ph, Y(382 - leap * 1.7 * ph * (1 - ph) * 2 + 66 * ph * ph), 2.4, 'rgba(210,242,252,.95)');
+  }
+  if (round === 2 && alt){ // lotus
+    for (let i = -2; i <= 2; i++) ell(X(366 + i * 9), Y(458 - Math.abs(i) * -2), 8, 11 - Math.abs(i) * 2, i ? '#e58bb5' : '#f2a9c6');
+    circ(X(366), Y(456), 4, '#ffd94d');
+  } else {
+    ell(X(366), Y(458), 15, 6, '#3e7d4e');
+    line(X(366), Y(458), X(378), Y(454), '#2c5a43', 2);
+  }
+
+  // great fern, far right (round III: silver)
+  const fernCol = (round === 2 && alt) ? '#b9c9c2' : '#35704a';
+  const fernCol2 = (round === 2 && alt) ? '#93a89e' : '#4c9459';
+  ctx.beginPath(); ctx.moveTo(X(528),Y(446)); ctx.lineTo(X(584),Y(446)); ctx.lineTo(X(576),Y(486)); ctx.lineTo(X(536),Y(486)); ctx.closePath();
+  ctx.fillStyle = '#6d4fa8'; ctx.fill();
+  for (let i = 0; i < 9; i++){
+    const a = -2.75 + i * .34;
+    leaf(X(556), Y(448), 62 + (i % 3) * 12, a, i % 2 ? fernCol : fernCol2);
+  }
+
+  // mushrooms (round I: one missing)
+  const shrooms = [[506,482,15],[528,472,20],[550,484,13]];
+  shrooms.forEach((m,i)=>{
+    if (round === 0 && alt && i === 1) return;
+    rr(X(m[0] - 4), Y(m[1] - 4), 8, 14, 3, '#f2e3c8');
+    ctx.beginPath(); ctx.arc(X(m[0]), Y(m[1] - 4), m[2], Math.PI, 2 * Math.PI); ctx.closePath();
+    ctx.fillStyle = '#c94f4f'; ctx.fill();
+    circ(X(m[0] - 6), Y(m[1] - 12), 3, '#fff'); circ(X(m[0] + 5), Y(m[1] - 16), 2.4, '#fff');
+  });
+
+  // watering can (round I: colour)
+  const canCol = (round === 0 && alt) ? '#4a90c2' : '#c97b3d';
+  const canDark = (round === 0 && alt) ? '#35709e' : '#a85f2a';
+  rr(X(66), Y(438), 58, 40, 8, canCol);
+  ctx.beginPath(); ctx.moveTo(X(124),Y(448)); ctx.lineTo(X(152),Y(428)); ctx.lineTo(X(158),Y(438)); ctx.lineTo(X(126),Y(462)); ctx.closePath();
+  ctx.fillStyle = canDark; ctx.fill();
+  ell(X(156), Y(432), 8, 6, canDark);
+  ctx.beginPath(); ctx.arc(X(84), Y(438), 17, Math.PI, 2 * Math.PI);
+  ctx.strokeStyle = canDark; ctx.lineWidth = 6; ctx.stroke();
+  circ(X(95), Y(458), 9, 'rgba(255,255,255,.35)');
+
+  // tulip bed along the front (round I: one violet)
+  const tulipCols = ['#e0584f','#f2a03d','#e0584f','#f7d154','#e0584f','#f2a03d','#e0584f'];
+  tulipCols.forEach((c,i)=>{
+    const tx = 150 + i * 32, ty = 478 + (i % 2) * 8;
+    line(X(tx), Y(ty + 22), X(tx), Y(ty + 4), '#35704a', 3);
+    leaf(X(tx), Y(ty + 18), 16, -.5, '#4c9459');
+    const col = (round === 0 && alt && i === 2) ? '#8e6cc9' : c;
+    ctx.beginPath();
+    ctx.moveTo(X(tx - 8), Y(ty - 8)); ctx.lineTo(X(tx - 8), Y(ty + 4));
+    ctx.quadraticCurveTo(X(tx), Y(ty + 12), X(tx + 8), Y(ty + 4));
+    ctx.lineTo(X(tx + 8), Y(ty - 8)); ctx.lineTo(X(tx + 3), Y(ty - 2));
+    ctx.lineTo(X(tx), Y(ty - 9)); ctx.lineTo(X(tx - 3), Y(ty - 2));
+    ctx.closePath(); ctx.fillStyle = col; ctx.fill();
+  });
+
+  // fireflies at night
+  if (round === 2){
+    const fr = mulberry32(SEED * 53 + 3);
+    for (let i = 0; i < 16; i++){
+      const fx2 = fr() * 580 + 10, fy2 = 180 + fr() * 260;
+      const tw = .35 + .65 * Math.abs(Math.sin(t * 1.6 + i * 1.7));
+      ctx.globalAlpha = tw; circ(X(fx2), Y(fy2), 2.6, '#ffe98a'); ctx.globalAlpha = 1;
+    }
+  }
+  ctx.restore();
+
+  // panel frame + caption
+  ctx.beginPath(); ctx.roundRect(ox, oy, PANEL.w, PANEL.h, 14);
+  ctx.strokeStyle = '#c9a35e'; ctx.lineWidth = 3; ctx.stroke();
+  rr(ox + 14, oy + 12, 118, 26, 13, 'rgba(20,38,32,.72)');
+  text(alt ? 'THE TWIN' : 'THE ORIGINAL', ox + 73, oy + 26, 13, '#f2e3c8', 'center', '700');
+}
+
+/* ---------- markers, hint, crosshair ---------- */
+function ring(x, y, r, style, width, dashed){
+  ctx.beginPath(); ctx.arc(x, y, r, 0, 7);
+  ctx.strokeStyle = style; ctx.lineWidth = width;
+  ctx.setLineDash(dashed ? [7, 6] : []); ctx.stroke(); ctx.setLineDash([]);
+}
+function drawMarkers(t){
+  const diffs = ROUNDS[round].diffs;
+  diffs.forEach((d, i)=>{
+    if (!found.has(i)) return;
+    const pulse = 1 + Math.max(0, .25 - (t - lastFoundAt) * .5) * (i === found.size - 1 ? 1 : 0);
+    [PANEL.lx, PANEL.rx].forEach(ox=>{
+      ring(ox + d.x, PANEL.y + d.y, d.r * .82 * pulse, '#e5484d', 5);
+      ring(ox + d.x, PANEL.y + d.y, d.r * .82 * pulse + 5, 'rgba(255,217,77,.9)', 2.5);
+      circ(ox + d.x + d.r * .58, PANEL.y + d.y - d.r * .58, 11, '#e5484d');
+      text('✓', ox + d.x + d.r * .58, PANEL.y + d.y - d.r * .58 + 1, 13, '#fff', 'center', '700');
+    });
+  });
+  if (hintIdx >= 0 && (SHOT === 'hint' || t < hintUntil) && !found.has(hintIdx)){
+    const d = diffs[hintIdx], pr = d.r + 14 + Math.sin(t * 5) * 6;
+    [PANEL.lx, PANEL.rx].forEach(ox=>{
+      ring(ox + d.x, PANEL.y + d.y, pr, 'rgba(255,217,77,.95)', 4, true);
+      ring(ox + d.x, PANEL.y + d.y, pr + 9, 'rgba(255,217,77,.35)', 3);
+    });
+  }
+  if (state === 'lose'){ // reveal what stayed hidden
+    diffs.forEach((d,i)=>{ if (!found.has(i))
+      [PANEL.lx, PANEL.rx].forEach(ox=>ring(ox + d.x, PANEL.y + d.y, d.r * .82, 'rgba(120,200,255,.9)', 3.5, true));
+    });
+  }
+  bursts = bursts.filter(b => t - b.at < .7);
+  bursts.forEach(b=>{
+    const p = (t - b.at) / .7;
+    ring(b.x, b.y, 12 + p * 46, 'rgba(255,217,77,' + (1 - p) + ')', 4);
+    for (let i = 0; i < 10; i++){ const a = i / 10 * Math.PI * 2;
+      circ(b.x + Math.cos(a) * p * 52, b.y + Math.sin(a) * p * 52, 3.5 * (1 - p) + 1, '#ffd94d'); }
+  });
+  ripples = ripples.filter(r => t - r.at < .55);
+  ripples.forEach(r=>{
+    const p = (t - r.at) / .55, s = 10 + p * 8;
+    ctx.globalAlpha = 1 - p;
+    line(r.x - s, r.y - s, r.x + s, r.y + s, '#e5484d', 5);
+    line(r.x + s, r.y - s, r.x - s, r.y + s, '#e5484d', 5);
+    ctx.globalAlpha = 1;
+  });
+  if (cross.shown && state === 'play'){
+    const ox = cross.panel ? PANEL.rx : PANEL.lx;
+    const cx = ox + cross.x, cy = PANEL.y + cross.y;
+    ring(cx, cy, 17, '#fff', 3); ring(cx, cy, 17, 'rgba(20,38,32,.6)', 5.5);
+    ring(cx, cy, 15, '#ffd94d', 2.5);
+    line(cx - 26, cy, cx - 9, cy, '#ffd94d', 3); line(cx + 9, cy, cx + 26, cy, '#ffd94d', 3);
+    line(cx, cy - 26, cx, cy - 9, '#ffd94d', 3); line(cx, cy + 9, cx, cy + 26, '#ffd94d', 3);
+  }
+}
+
+/* ---------- HUD & overlays ---------- */
+const BUTTONS = [
+  { id:'hint',    x:852,  y:640, w:118, h:44, label:()=>'Hint · ' + hints },
+  { id:'pause',   x:982,  y:640, w:118, h:44, label:()=> state === 'pause' ? 'Resume' : 'Pause' },
+  { id:'restart', x:1112, y:640, w:144, h:44, label:()=>'Restart' },
+];
+function drawHUD(t){
+  const R = ROUNDS[round], remain = R.diffs.length - found.size;
+  text('The Midnight Conservatory', 24, 34, 30, '#f2e3c8', 'left', '700');
+  text(R.name + '  ·  visit ' + (round + 1) + ' of 3  ·  found ' + found.size + ' of 7',
+       24, 66, 17, '#9fc4a8', 'left', '600');
+  if (state === 'play' && timeLeft < 20 && Math.floor(t * 2) % 2 === 0)
+    text('The clock is nearly out!', 24, 90, 15, '#e5484d', 'left', '700');
+
+  // the remaining counter — big, central, unmissable
+  rr(430, 14, 420, 72, 18, remain ? '#7c3f4d' : '#2c6e4a');
+  ctx.beginPath(); ctx.roundRect(430, 14, 420, 72, 18);
+  ctx.strokeStyle = '#e0b25e'; ctx.lineWidth = 2.5; ctx.stroke();
+  text(remain === 0 ? 'All seven found!' :
+       remain === 1 ? '1 difference remains' : remain + ' differences remain',
+       640, 40, 27, '#fff7e6', 'center', '700');
+  R.diffs.forEach((d,i)=>{
+    circ(640 + (i - 3) * 34, 68, 9, found.has(i) ? '#ffd94d' : 'rgba(255,255,255,.28)');
+    if (found.has(i)) text('✓', 640 + (i - 3) * 34, 69, 11, '#7c3f4d', 'center', '700');
+  });
+
+  text('Score ' + score, 1256, 30, 24, '#f2e3c8', 'right', '700');
+  let heartsStr = '';
+  for (let i = 0; i < 3; i++) heartsStr += i < hearts ? '♥' : '♡';
+  text(heartsStr, 1256, 62, 24, '#e5484d', 'right', '700');
+
+  // timer bar across the top of the pictures
+  const frac = Math.max(0, timeLeft / R.time);
+  rr(24, 92, 1232, 7, 3.5, 'rgba(255,255,255,.16)');
+  rr(24, 92, 1232 * frac, 7, 3.5, timeLeft < 20 ? '#e5484d' : '#7fc46a');
+  // seconds pill riding the end of the timer bar, so the clock is readable
+  // at a glance in play and in screenshots alike
+  const secs = Math.ceil(Math.max(0, timeLeft));
+  const pillX = Math.max(24, Math.min(1196, 24 + 1232 * frac - 30));
+  rr(pillX, 84, 60, 22, 11, timeLeft < 20 ? '#7c2d31' : '#1e3a32');
+  text(secs + 's left', pillX + 30, 96, 13, '#f2e3c8', 'center', '700');
+
+  // footer: message / controls + buttons
+  if (t < messageUntil && message) text(message, 24, 656, 19, '#ffd94d', 'left', '600');
+  else text('Click either picture · Arrows/WASD + Enter to mark · Tab switches picture · H hint · P pause · R restart · M sound',
+            24, 656, 16.5, '#9fc4a8', 'left', '600');
+  text('Wrong clicks cost a heart and 5 seconds. Three visits, twenty-one secrets.',
+       24, 688, 15, '#6f8f7a', 'left', '600');
+  BUTTONS.forEach(b=>{
+    rr(b.x, b.y, b.w, b.h, 12, '#1e3a32');
+    ctx.beginPath(); ctx.roundRect(b.x, b.y, b.w, b.h, 12);
+    ctx.strokeStyle = '#c9a35e'; ctx.lineWidth = 2; ctx.stroke();
+    text(b.label(), b.x + b.w / 2, b.y + b.h / 2 + 1, 18, '#f2e3c8', 'center', '700');
+  });
+}
+function overlay(title, lines, foot){
+  ctx.fillStyle = 'rgba(8,20,17,.55)'; ctx.fillRect(0, 0, W, H);
+  rr(340, 196, 600, 330, 22, 'rgba(18,38,32,.96)');
+  ctx.beginPath(); ctx.roundRect(340, 196, 600, 330, 22);
+  ctx.strokeStyle = '#c9a35e'; ctx.lineWidth = 3; ctx.stroke();
+  text(title, 640, 252, 38, '#f2e3c8', 'center', '700');
+  lines.forEach((l,i)=>text(l, 640, 308 + i * 34, 20, '#cfe3d2', 'center', '600'));
+  if (foot) text(foot, 640, 486, 18, '#ffd94d', 'center', '700');
+}
+function grade(){ return score >= 2600 ? 'S' : score >= 2200 ? 'A' : score >= 1800 ? 'B' : score >= 1400 ? 'C' : 'D'; }
+
+function draw(t){
+  ctx.save();
+  if (t < shakeUntil) ctx.translate(Math.sin(t * 90) * 5, 0);
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#122b24'); bg.addColorStop(1, '#0b1a17');
+  ctx.fillStyle = bg; ctx.fillRect(-8, 0, W + 16, H);
+  drawScene(PANEL.lx, PANEL.y, false, t);
+  drawScene(PANEL.rx, PANEL.y, true, t);
+  drawMarkers(t);
+  drawHUD(t);
+  if (state === 'title')
+    overlay('The Midnight Conservatory',
+      ['Two pictures of one glasshouse — but the twin has changed.',
+       'Seven details differ on every visit. Ring them all,',
+       'on either picture, before the clock runs out.',
+       'Fern Dawn · Orchid Noon · Moonmoth Night'],
+      'Click or press Enter to step inside');
+  else if (state === 'pause')
+    overlay('Paused', ['The plants wait, patiently.'], 'P or Esc to resume · R to restart');
+  else if (state === 'clear')
+    overlay(ROUNDS[round].name + ' — complete!',
+      ['Every changed detail, ringed.',
+       'Time bonus +' + Math.ceil(timeLeft) * 5 + ' · hearts bonus +' + hearts * 50,
+       'Score ' + score],
+      round < 2 ? 'Click or press Enter for the next visit' : '');
+  else if (state === 'win')
+    overlay('The conservatory is whole again',
+      ['All twenty-one secrets found.',
+       'Final score ' + score + ' · hearts left ' + hearts + ' · hints left ' + hints,
+       'Grade  ' + grade()],
+      'R or click to play again');
+  else if (state === 'lose')
+    overlay('The twin keeps its secrets',
+      [hearts <= 0 ? 'No hearts left.' : 'The clock ran out.',
+       'The blue rings show what stayed hidden.',
+       'Score ' + score],
+      'R or click to try again');
+  ctx.restore();
+}
+
+/* ---------- play logic ---------- */
+function markAt(panel, lx, ly){
+  if (state !== 'play') return;
+  const diffs = ROUNDS[round].diffs, tol = ROUNDS[round].tol;
+  let best = -1, bestD = 1e9;
+  diffs.forEach((d,i)=>{
+    const dist = Math.hypot(lx - d.x, ly - d.y);
+    if (dist < bestD){ bestD = dist; best = i; }
+  });
+  const ox = panel ? PANEL.rx : PANEL.lx;
+  if (best >= 0 && bestD <= tol + diffs[best].r * .35){
+    if (found.has(best)){ message = 'Already ringed — that one is safe.'; messageUntil = elapsed + 1.6; return; }
+    found.add(best); streak++;
+    const gained = 100 + Math.min(100, (streak - 1) * 25);
+    score += gained; lastFoundAt = elapsed; hintIdx = -1;
+    [PANEL.lx, PANEL.rx].forEach(o=>bursts.push({x:o + diffs[best].x, y:PANEL.y + diffs[best].y, at:elapsed}));
+    message = 'Found: ' + diffs[best].label + '  (+' + gained + ')';
+    messageUntil = elapsed + 2.6;
+    sndFind();
+    if (found.size === diffs.length) roundComplete();
+  } else {
+    hearts--; streak = 0; timeLeft = Math.max(0, timeLeft - 5);
+    shakeUntil = elapsed + .3;
+    ripples.push({x: ox + lx, y: PANEL.y + ly, at: elapsed});
+    message = hearts > 0 ? 'Nothing changed there — a heart and 5 seconds gone.' : 'That was the last heart.';
+    messageUntil = elapsed + 2.4;
+    sndWrong();
+    if (hearts <= 0) lose();
+  }
+}
+function roundComplete(){
+  score += Math.ceil(timeLeft) * 5 + hearts * 50;
+  if (round === 2){ state = 'win'; sndWin(); }
+  else { state = 'clear'; sndWin(); }
+}
+function lose(){ if (state === 'play'){ state = 'lose'; sndLose(); } }
+function useHint(){
+  if (state !== 'play' || hints <= 0) return;
+  const open = ROUNDS[round].diffs.map((d,i)=>i).filter(i=>!found.has(i));
+  if (!open.length) return;
+  hints--; score = Math.max(0, score - 30);
+  hintIdx = open[Math.floor(mulberry32(SEED + round * 17 + hints * 101)() * open.length)];
+  hintUntil = elapsed + 3;
+  message = 'A golden ring circles one secret (−30).';
+  messageUntil = elapsed + 2.4;
+  sndHint();
+}
+function advance(){
+  if (state === 'title' || state === 'win' || state === 'lose') resetGame();
+  else if (state === 'clear') startRound(round + 1);
+  else if (state === 'pause') state = 'play';
+}
+
+/* ---------- input ---------- */
+function toGame(e){
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+}
+cv.addEventListener('pointerdown', e=>{
+  const p = toGame(e);
+  for (const b of BUTTONS){
+    if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h){
+      if (b.id === 'hint') useHint();
+      else if (b.id === 'pause' && (state === 'play' || state === 'pause')) state = state === 'play' ? 'pause' : 'play';
+      else if (b.id === 'restart') resetGame();
+      return;
+    }
+  }
+  if (state !== 'play'){ advance(); return; }
+  cross.shown = false;
+  if (p.y >= PANEL.y && p.y <= PANEL.y + PANEL.h){
+    if (p.x >= PANEL.lx && p.x <= PANEL.lx + PANEL.w) markAt(0, p.x - PANEL.lx, p.y - PANEL.y);
+    else if (p.x >= PANEL.rx && p.x <= PANEL.rx + PANEL.w) markAt(1, p.x - PANEL.rx, p.y - PANEL.y);
+  }
+});
+window.addEventListener('keydown', e=>{
+  const k = e.key.toLowerCase();
+  if (['arrowup','arrowdown','arrowleft','arrowright',' ','tab'].includes(k)) e.preventDefault();
+  if (k === 'm'){ muted = !muted; message = muted ? 'Sound off.' : 'Sound on.'; messageUntil = elapsed + 1.5; return; }
+  if (k === 'r'){ resetGame(); return; }
+  if (k === 'p' || k === 'escape'){
+    if (state === 'play') state = 'pause'; else if (state === 'pause') state = 'play';
+    return;
+  }
+  if (state !== 'play'){
+    if (k === 'enter' || k === ' ') advance();
+    return;
+  }
+  const step = e.shiftKey ? 6 : 22;
+  const move = (dx, dy)=>{ cross.shown = true;
+    cross.x = Math.max(8, Math.min(PANEL.w - 8, cross.x + dx));
+    cross.y = Math.max(8, Math.min(PANEL.h - 8, cross.y + dy)); };
+  if (k === 'arrowleft' || k === 'a') move(-step, 0);
+  else if (k === 'arrowright' || k === 'd') move(step, 0);
+  else if (k === 'arrowup' || k === 'w') move(0, -step);
+  else if (k === 'arrowdown' || k === 's') move(0, step);
+  else if (k === 'tab'){ cross.shown = true; cross.panel = 1 - cross.panel; }
+  else if (k === 'enter' || k === ' '){ cross.shown = true; markAt(cross.panel, cross.x, cross.y); }
+  else if (k === 'h') useHint();
+});
+
+/* ---------- staged screenshots (deterministic) ---------- */
+function stageShot(name){
+  resetGame();
+  if (name === 'cover'){
+    [0, 3, 5].forEach(i=>found.add(i));
+    score = 340; timeLeft = 84; cross = {panel:1, x:388, y:172, shown:true};
+    message = 'Found: the watering can changed colour  (+125)';
+    messageUntil = 1e9;
+  } else if (name === 'play'){
+    startRound(1); [1, 4].forEach(i=>found.add(i));
+    score = 980; hearts = 2; timeLeft = 61;
+    cross = {panel:0, x:335, y:398, shown:true};
+    message = 'Orchid Noon — five secrets still hide.';
+    messageUntil = 1e9;
+  } else if (name === 'hint'){
+    startRound(2); [0, 5].forEach(i=>found.add(i));
+    score = 1740; hearts = 2; hints = 2; timeLeft = 47;
+    hintIdx = 2; hintUntil = 1e9;
+    message = 'A golden ring circles one secret (−30).';
+    messageUntil = 1e9;
+  } else if (name === 'win'){
+    startRound(2); ROUNDS[2].diffs.forEach((d,i)=>found.add(i));
+    score = 2685; hearts = 2; hints = 1; timeLeft = 23;
+    state = 'win';
+  }
+  state = name === 'win' ? 'win' : 'play';
+}
+
+/* ---------- main loop ---------- */
+if (SHOT) stageShot(SHOT);
+let prev = performance.now();
+function frame(now){
+  const dt = Math.min(.05, (now - prev) / 1000); prev = now;
+  if (!SHOT){
+    elapsed += dt;
+    if (state === 'play'){
+      timeLeft -= dt;
+      if (timeLeft <= 0){ timeLeft = 0; lose(); }
+    }
+    draw(elapsed);
+  } else {
+    elapsed = 1.2;               // frozen, deterministic stage
+    draw(1.2);
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
